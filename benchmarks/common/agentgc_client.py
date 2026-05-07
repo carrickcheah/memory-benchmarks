@@ -311,14 +311,38 @@ class AgentGCClient:
         score_debug: bool = False,
     ) -> list[dict]:
         """Retrieve top_k memories for `query` from user's store. Returns
-        a list of mem0-shaped {memory, score, id} dicts in rank order."""
+        a list of mem0-shaped {memory, score, id} dicts in rank order.
+
+        Routing (Fix #5: CoT query expansion):
+        - Queries with >=4 words go through `retrieve_hybrid_expanded`,
+          which asks the LLM for 2-3 rewrites ("Alice's last day at
+          Google", "Alice's role at Google", "Alice's departure from
+          Google") and fuses the per-rewrite hybrid results via N-list
+          RRF. Targets multi-hop questions where one phrasing alone
+          misses the relevant memory.
+        - Short keyword queries (<4 words) skip expansion — the LLM
+          rewrite cost isn't justified when the query is already a
+          single noun phrase.
+        """
         gc = await self._handle(user_id)
+        # Word-count gate: skip CoT expansion for short keyword queries
+        # to save a per-call LLM round-trip (~500 ms - 2 s) plus the
+        # N-1 extra hybrid retrievals it triggers. 4 words is the
+        # threshold where multi-hop questions tend to start.
+        use_expansion = len(query.split()) >= 4
         try:
             async with self._sem:
-                # retrieve_hybrid uses vec+BM25 when an embedder is
-                # configured, falls back to lexical when not — same
-                # surface either way.
-                hits = await gc.retrieve_hybrid(user_id, query, top_k)
+                if use_expansion:
+                    # retrieve_hybrid_expanded: LLM rewrites the query
+                    # into 2-3 angles, runs hybrid on each, fuses via
+                    # N-list RRF. Falls back to lexical-only inside
+                    # agentgc when no embedder is configured.
+                    hits = await gc.retrieve_hybrid_expanded(user_id, query, top_k)
+                else:
+                    # retrieve_hybrid uses vec+BM25 when an embedder is
+                    # configured, falls back to lexical when not — same
+                    # surface either way.
+                    hits = await gc.retrieve_hybrid(user_id, query, top_k)
         except Exception as exc:
             logger.warning("SEARCH retrieve failed (user=%s): %s", user_id, str(exc)[:200])
             return []
