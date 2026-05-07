@@ -1,17 +1,17 @@
 """
-AgentGC Client
-==============
+MemGC Client
+============
 
 Async adapter exposing the Mem0Client interface (`add`, `search`,
-`delete_user`) backed by the local agentgc Python binding. Lets us
-run agentgc through the same harness Mem0 published its Apr-2026
+`delete_user`) backed by the local memgc Python binding. Lets us
+run memgc through the same harness Mem0 published its Apr-2026
 numbers on.
 
 Design choices:
 - Per-user SQLite file at `<dbs_dir>/<user_id>.db`. delete_user just
   unlinks the file. Keeps tenants fully isolated and avoids needing
   a delete-by-scope SQL escape hatch we don't have in the binding.
-- agentgc.AgentGC.{open,extract,retrieve,consolidate} are sync; we
+- memgc.MemGC.{open,extract,retrieve,consolidate} are sync; we
   wrap each call in asyncio.to_thread so the harness's async
   scheduling still works.
 - Session timestamps ride as STRUCTURED METADATA, not text. We call
@@ -22,7 +22,7 @@ Design choices:
   the caller can prepend the date at answer-prompt time — mirrors
   the Mem0 91.6%-on-LoCoMo recipe.
 - Score is the real fused score from `retrieve_hybrid` (RRF + cosine
-  blend). agentgc's binding exposes it as `row.score`; we surface it
+  blend). memgc's binding exposes it as `row.score`; we surface it
   unchanged so downstream ranking / threshold metrics see the
   signal, not a synthesized rank-reciprocal.
 """
@@ -36,7 +36,19 @@ import re
 from pathlib import Path
 from typing import Any
 
-import agentgc
+# The Python binding is being renamed `agentgc` -> `memgc` to match the
+# crate. While that rename is mid-flight on PyPI, we accept either
+# wheel: prefer `memgc` (post-rename), fall back to `agentgc` (pre-
+# rename). Once `memgc` ships and the old wheel is yanked, drop the
+# fallback.
+try:
+    import memgc as _gc  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover - transitional shim
+    import agentgc as _gc  # type: ignore[import-not-found,no-redef]
+
+# Resolve the engine class under whichever name the wheel exposes it.
+# Post-rename: `memgc.MemGC`. Pre-rename: `agentgc.AgentGC`.
+_MemGCEngine = getattr(_gc, "MemGC", None) or getattr(_gc, "AgentGC")
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +66,7 @@ logger = logging.getLogger(__name__)
 #
 # Strategy:
 #   1. WRITE side — when we feed a turn to `gc.extract`, wrap the text as
-#      `[speaker={Speaker}] [{role}] {Speaker}: ...`. The agentgc extract
+#      `[speaker={Speaker}] [{role}] {Speaker}: ...`. The memgc extract
 #      prompt already instructs the model to "PRESERVE NAMED ENTITIES
 #      verbatim", so the speaker name reliably ends up *inside* the
 #      extracted fact (e.g. "Caroline lost her job"). The `[speaker=...]`
@@ -174,8 +186,8 @@ def _strip_speaker_envelope(memory_text: str) -> str:
     return _SPEAKER_TAG_RE.sub("", memory_text, count=1).lstrip()
 
 
-class AgentGCClient:
-    """Async agentgc client mirroring the Mem0Client surface used by the
+class MemGCClient:
+    """Async memgc client mirroring the Mem0Client surface used by the
     memory-benchmarks harness."""
 
     def __init__(
@@ -194,10 +206,10 @@ class AgentGCClient:
         max_concurrent: int = 4,
     ):
         # Storage location — one SQLite file per user_id (scope).
-        self.dbs_dir = Path(dbs_dir or os.getenv("AGENTGC_DBS_DIR", "./.agentgc-bench-dbs")).resolve()
+        self.dbs_dir = Path(dbs_dir or os.getenv("MEMGC_DBS_DIR", "./.memgc-bench-dbs")).resolve()
         self.dbs_dir.mkdir(parents=True, exist_ok=True)
 
-        # Azure config — agentgc's own LLM calls (extract, consolidate)
+        # Azure config — memgc's own LLM calls (extract, consolidate)
         # use these. Fallback to common env-var names so the harness
         # picks them up automatically.
         self.azure_endpoint = azure_endpoint or os.getenv("AZURE_OPENAI_BASE_URL", "")
@@ -208,7 +220,7 @@ class AgentGCClient:
 
         # Embedder config — optional. If provided, retrieve_hybrid uses
         # vec+BM25 fusion. If absent, retrieve_hybrid falls back to
-        # lexical-only inside agentgc.
+        # lexical-only inside memgc.
         self.embedder_endpoint = embedder_endpoint or os.getenv("AZURE_EMBEDDING_BASE_URL", "")
         self.embedder_api_key = embedder_api_key or os.getenv("AZURE_EMBEDDING_API_KEY") or self.azure_api_key
         self.embedder_deployment = embedder_deployment or os.getenv("AZURE_EMBEDDING_DEPLOYMENT") or os.getenv("OPENAI_EMBEDDING_MODEL", "")
@@ -223,15 +235,15 @@ class AgentGCClient:
 
         if not all([self.azure_endpoint, self.azure_api_key, self.azure_deployment, self.azure_api_version]):
             raise RuntimeError(
-                "AgentGCClient: Azure OpenAI chat config incomplete. Set AZURE_OPENAI_BASE_URL, "
+                "MemGCClient: Azure OpenAI chat config incomplete. Set AZURE_OPENAI_BASE_URL, "
                 "AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT, AZURE_OPENAI_API_VERSION."
             )
 
-        # One AgentGC handle per user, lazily opened. Caching avoids
+        # One MemGC handle per user, lazily opened. Caching avoids
         # re-running migrations on every search.
         self._handles: dict[str, Any] = {}
         self._handles_lock = asyncio.Lock()
-        # Bounded concurrency — agentgc.extract is per-message and
+        # Bounded concurrency — memgc.extract is per-message and
         # synchronous; too many in-flight just burns Azure rate limits.
         self._sem = asyncio.Semaphore(max_concurrent)
 
@@ -261,7 +273,7 @@ class AgentGCClient:
             # refuses to open a non-existent file (error code 14).
             sqlite_url = f"sqlite://{db_path}?mode=rwc"
             if self.embedder_enabled:
-                h = await agentgc.AgentGC.open_with_embedder(
+                h = await _MemGCEngine.open_with_embedder(
                     sqlite_url=sqlite_url,
                     azure_endpoint=self.azure_endpoint,
                     azure_api_key=self.azure_api_key,
@@ -275,7 +287,7 @@ class AgentGCClient:
                     embedder_dimensions=self.embedder_dimensions,
                 )
             else:
-                h = await agentgc.AgentGC.open(
+                h = await _MemGCEngine.open(
                     sqlite_url=sqlite_url,
                     azure_endpoint=self.azure_endpoint,
                     azure_api_key=self.azure_api_key,
@@ -295,10 +307,10 @@ class AgentGCClient:
         custom_instructions: str | None = None,
         metadata: dict | None = None,
     ) -> dict | None:
-        """Ingest a list of conversation messages into the agentgc store
+        """Ingest a list of conversation messages into the memgc store
         for `user_id`. Returns mem0-shaped {"results": [{memory, id}]}.
 
-        Each message becomes its own extract() call. agentgc may decide
+        Each message becomes its own extract() call. memgc may decide
         a message is uninteresting and return None — those are skipped."""
         gc = await self._handle(user_id)
         results: list[dict[str, Any]] = []
@@ -402,7 +414,7 @@ class AgentGCClient:
                     # retrieve_hybrid_expanded: LLM rewrites the query
                     # into 2-3 angles, runs hybrid on each, fuses via
                     # N-list RRF. Falls back to lexical-only inside
-                    # agentgc when no embedder is configured.
+                    # memgc when no embedder is configured.
                     hits = await gc.retrieve_hybrid_expanded(user_id, query, top_k)
                 else:
                     # retrieve_hybrid uses vec+BM25 when an embedder is
@@ -423,7 +435,7 @@ class AgentGCClient:
         # Fix #1+#3 — surface the REAL fused score from `retrieve_hybrid`
         # via `row.score`. Fall back to a rank-reciprocal only when the
         # binding leaves it unset (lexical-only fallback path inside
-        # agentgc when no embedder is configured). Also surface
+        # memgc when no embedder is configured). Also surface
         # `session_date_iso` (or `created_at_iso` when no in-world time
         # was recorded) as `timestamp` so the answer prompt can ground
         # relative-time questions ("when did X happen") against an
@@ -460,7 +472,7 @@ class AgentGCClient:
         return results
 
     async def delete_user(self, user_id: str) -> bool:
-        """Drop a user's entire memory store. Closes the AgentGC handle
+        """Drop a user's entire memory store. Closes the MemGC handle
         and unlinks the SQLite file."""
         async with self._handles_lock:
             self._handles.pop(user_id, None)
@@ -480,7 +492,7 @@ class AgentGCClient:
             return False
 
     async def aclose(self) -> None:
-        """No-op — agentgc handles don't require explicit close. Provided
+        """No-op — memgc handles don't require explicit close. Provided
         for parity with Mem0Client."""
         async with self._handles_lock:
             self._handles.clear()
