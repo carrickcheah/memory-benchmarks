@@ -11,6 +11,10 @@ evals.db
 evals.db-wal
 evals.db-shm
 
+# memgc per-user SQLite stores (runtime cache)
+.memgc-bench-dbs/
+.agentgc-bench-dbs/
+
 # Outputs
 results/
 !results/platform/
