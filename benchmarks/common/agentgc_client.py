@@ -14,10 +14,17 @@ Design choices:
 - agentgc.AgentGC.{open,extract,retrieve,consolidate} are sync; we
   wrap each call in asyncio.to_thread so the harness's async
   scheduling still works.
-- Score is synthetic — agentgc.retrieve returns rows in score-sorted
-  order but doesn't expose the score float on MemoryRow. We assign
-  rank-based scores (1.0 / (rank+1)) so the harness's downstream
-  ranking metrics still work.
+- Session timestamps ride as STRUCTURED METADATA, not text. We call
+  `extract_with_session_date(scope, message, ts)` so the in-world
+  event time lands on `Memory.session_date` and never pollutes the
+  embedded content. At search time we surface the timestamp from
+  `row.session_date_iso` (falling back to `row.created_at_iso`) so
+  the caller can prepend the date at answer-prompt time — mirrors
+  the Mem0 91.6%-on-LoCoMo recipe.
+- Score is the real fused score from `retrieve_hybrid` (RRF + cosine
+  blend). agentgc's binding exposes it as `row.score`; we surface it
+  unchanged so downstream ranking / threshold metrics see the
+  signal, not a synthesized rank-reciprocal.
 """
 
 from __future__ import annotations
@@ -32,117 +39,6 @@ from typing import Any
 import agentgc
 
 logger = logging.getLogger(__name__)
-
-
-# --------------------------------------------------------------------------
-# Temporal anchor detection
-# --------------------------------------------------------------------------
-# A "temporal anchor" is a phrase whose meaning depends on WHEN it was said.
-# "Yesterday" only resolves to a real date if you know the speaker's today.
-# "I prefer dark mode" doesn't — it's atemporal.
-#
-# Why this matters: the LoCoMo benchmark adapter previously prefixed EVERY
-# message with the session's absolute date so agentgc.extract() could turn
-# "yesterday" into "19 Jan 2023". That lifted the temporal category from
-# 15% to 65% but tanked single-hop from 79% to 64% — atemporal preference
-# facts ("I like blue", "Caroline hikes") suddenly inherited a date that
-# both polluted retrieval and confused extract.
-#
-# Fix A: only prefix the date when the message actually contains a
-# relative time reference. False positives are cheap (you just lose a few
-# tokens to a date prefix on a fact that didn't need one); false
-# negatives cost temporal recall. So the patterns below err generous.
-_TEMPORAL_ANCHOR_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Relative day words: yesterday, today, tomorrow, tonight, tonite
-    re.compile(r"\b(?:yesterday|today|tomorrow|tonight|tonite)\b", re.IGNORECASE),
-    # Time-of-day phrases: "this morning", "this afternoon", "this evening", "this weekend"
-    re.compile(
-        r"\bthis\s+(?:morning|afternoon|evening|night|weekend|week|month|year)\b",
-        re.IGNORECASE,
-    ),
-    # Relative spans: last/next/previous/coming/upcoming + (week|month|year|...)
-    re.compile(
-        r"\b(?:last|next|previous|prev|coming|upcoming|past|recent)\s+"
-        r"(?:second|minute|hour|day|night|week|weekend|fortnight|month|"
-        r"quarter|year|decade|monday|tuesday|wednesday|thursday|friday|"
-        r"saturday|sunday|january|february|march|april|may|june|july|"
-        r"august|september|october|november|december|summer|winter|"
-        r"spring|fall|autumn|christmas|easter|holiday|holidays|"
-        r"semester|term|season|birthday|anniversary)\b",
-        re.IGNORECASE,
-    ),
-    # "N <unit> ago" / "in N <unit>" patterns: "3 days ago", "two weeks ago",
-    # "in 5 minutes", "a year ago"
-    re.compile(
-        r"\b(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|"
-        r"eleven|twelve|few|several|couple)\s+"
-        r"(?:second|minute|hour|day|night|week|weekend|fortnight|month|"
-        r"quarter|year|decade)s?\s+ago\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\bin\s+(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|"
-        r"eleven|twelve|few|several|couple)\s+"
-        r"(?:second|minute|hour|day|night|week|weekend|fortnight|month|"
-        r"quarter|year|decade)s?\b",
-        re.IGNORECASE,
-    ),
-    # "just now", "a moment ago", "right now", "recently", "lately", "earlier"
-    re.compile(
-        r"\b(?:just\s+now|right\s+now|a\s+moment\s+ago|moments\s+ago|"
-        r"recently|lately|earlier|currently|nowadays|presently|soon|"
-        r"shortly|imminently)\b",
-        re.IGNORECASE,
-    ),
-    # Explicit month-day dates: "January 19", "Jan 19", "January 19th", "19 January"
-    re.compile(
-        r"\b(?:january|february|march|april|may|june|july|august|september|"
-        r"october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|"
-        r"oct|nov|dec)\s+\d{1,2}(?:st|nd|rd|th)?\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:january|february|march|"
-        r"april|may|june|july|august|september|october|november|december|"
-        r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b",
-        re.IGNORECASE,
-    ),
-    # Numeric date forms: 1/19/2023, 01-19-23, 2023-01-19, 19.01.2023
-    re.compile(r"\b\d{1,4}[/\-.]\d{1,2}[/\-.]\d{1,4}\b"),
-    # Year mentions on their own — "in 2023", "back in 1999"
-    re.compile(r"\b(?:in|back\s+in|since|until|by|before|after)\s+(?:19|20)\d{2}\b", re.IGNORECASE),
-    # Explicit times: "3:30 pm", "11:45", "9am", "10 PM"
-    re.compile(r"\b\d{1,2}:\d{2}(?:\s*[ap]\.?m\.?)?\b", re.IGNORECASE),
-    re.compile(r"\b\d{1,2}\s*[ap]\.?m\.?\b", re.IGNORECASE),
-    # Day-of-week alone often implies a relative day: "On Friday", "Saturday I went"
-    re.compile(
-        r"\b(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
-        re.IGNORECASE,
-    ),
-)
-
-
-def _has_temporal_anchor(text: str) -> bool:
-    """Return True if `text` contains a time-relative phrase that the
-    session date could resolve to a real moment.
-
-    Examples:
-        >>> _has_temporal_anchor("I lost my job yesterday")
-        True
-        >>> _has_temporal_anchor("Today I started my new role")
-        True
-        >>> _has_temporal_anchor("Last week I visited Paris")
-        True
-        >>> _has_temporal_anchor("I prefer dark mode")
-        False
-        >>> _has_temporal_anchor("My favorite color is blue")
-        False
-        >>> _has_temporal_anchor("Caroline likes hiking")
-        False
-    """
-    if not text:
-        return False
-    return any(p.search(text) for p in _TEMPORAL_ANCHOR_PATTERNS)
 
 
 # --------------------------------------------------------------------------
@@ -407,19 +303,17 @@ class AgentGCClient:
         gc = await self._handle(user_id)
         results: list[dict[str, Any]] = []
 
-        # Compute the session-date prefix once. We attach it ONLY to
-        # messages whose content has a temporal anchor (yesterday, last
-        # week, "Jan 19", etc). Always-prefixing every message lifted
-        # LoCoMo temporal from 15% to 65% but tanked single-hop from 79%
-        # to 64% — atemporal preference facts ("I prefer dark mode")
-        # picked up dates that polluted retrieval. Conditional prefixing
-        # keeps the temporal win without poisoning single-hop. The
-        # harness passes the session epoch via the `timestamp` kwarg.
-        date_prefix = ""
-        if timestamp:
-            from datetime import datetime, timezone
-            dt = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
-            date_prefix = f"[{dt.day} {dt.strftime('%B')} {dt.year}] "
+        # Fix #1+#3 — session timestamp rides as STRUCTURED METADATA, not
+        # text. When the harness passes a positive `timestamp`, we route
+        # through `extract_with_session_date` so the in-world event time
+        # lands on `Memory.session_date` instead of polluting the embedded
+        # content. The text we hand the extractor stays free of date
+        # prefixes; relative-time references inside the message ("yesterday")
+        # are resolved by the answer LLM at retrieval time using the
+        # `session_date_iso` we surface from `search()`.
+        session_ts: int | None = (
+            int(timestamp) if isinstance(timestamp, int) and timestamp > 0 else None
+        )
 
         # Speaker bookkeeping for Fix #4 — see module-level notes. We
         # collect every speaker we see on this batch and merge them into
@@ -432,10 +326,6 @@ class AgentGCClient:
             content = msg.get("content", "")
             if not content:
                 return None
-            # Only prepend the absolute date when the message text
-            # actually contains a relative-time reference. Otherwise the
-            # date is noise.
-            prefix = date_prefix if (date_prefix and _has_temporal_anchor(content)) else ""
             # Speaker envelope (Fix #4) — pull the speaker out of the
             # LoCoMo "Speaker: text" prefix and front-load the name as
             # an explicit tag. The extractor's "PRESERVE NAMED ENTITIES
@@ -448,10 +338,17 @@ class AgentGCClient:
                 speaker_tag = f"[speaker={speaker}] "
             else:
                 speaker_tag = ""
-            text = f"{prefix}{speaker_tag}[{role}] {content}"
+            text = f"{speaker_tag}[{role}] {content}"
             try:
                 async with self._sem:
-                    mem = await gc.extract(user_id, text)
+                    if session_ts is not None:
+                        # extract_with_session_date stamps the resulting
+                        # Memory row with `session_date = session_ts`. No
+                        # date prefix is added to the text — the timestamp
+                        # is metadata only.
+                        mem = await gc.extract_with_session_date(user_id, text, session_ts)
+                    else:
+                        mem = await gc.extract(user_id, text)
             except Exception as exc:
                 logger.warning("ADD extract failed (user=%s): %s", user_id, str(exc)[:200])
                 return None
@@ -523,9 +420,14 @@ class AgentGCClient:
         async with self._speakers_lock:
             known_speakers = tuple(self._known_speakers.get(user_id, {}).keys())
 
-        # agentgc.retrieve returns score-sorted MemoryRow list; assign
-        # synthetic rank-based scores so downstream metrics that need a
-        # numeric score still work.
+        # Fix #1+#3 — surface the REAL fused score from `retrieve_hybrid`
+        # via `row.score`. Fall back to a rank-reciprocal only when the
+        # binding leaves it unset (lexical-only fallback path inside
+        # agentgc when no embedder is configured). Also surface
+        # `session_date_iso` (or `created_at_iso` when no in-world time
+        # was recorded) as `timestamp` so the answer prompt can ground
+        # relative-time questions ("when did X happen") against an
+        # absolute date.
         results = []
         for rank, row in enumerate(hits):
             content = row.content or ""
@@ -539,11 +441,14 @@ class AgentGCClient:
             # `speaker` key, so we MUST embed it in the memory text itself —
             # that's the only channel the answer prompt actually reads.
             display_memory = f"[{speaker}] {stripped}" if speaker else stripped
+            score = row.score if row.score is not None else round(1.0 / (rank + 1), 6)
+            timestamp = row.session_date_iso or row.created_at_iso
             entry: dict[str, Any] = {
                 "id": row.id,
                 "memory": display_memory,
-                "score": round(1.0 / (rank + 1), 6),
+                "score": score,
                 "created_at": row.created_at_iso,
+                "timestamp": timestamp,
             }
             if speaker:
                 # Surface the speaker explicitly too. The OSS harness
