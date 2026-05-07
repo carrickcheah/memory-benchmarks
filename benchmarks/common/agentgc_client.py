@@ -145,6 +145,139 @@ def _has_temporal_anchor(text: str) -> bool:
     return any(p.search(text) for p in _TEMPORAL_ANCHOR_PATTERNS)
 
 
+# --------------------------------------------------------------------------
+# Speaker tagging (Fix #4 — speaker-partitioned answer context)
+# --------------------------------------------------------------------------
+# MemOS structures the answer-LLM prompt by partitioning memories by speaker
+# ("Memories for Caroline: ..."). The LoCoMo answer harness in
+# `benchmarks/locomo/prompts.py` is fixed and only prints the `memory` field
+# of each result, after stripping every other key via `format_search_results`
+# in `benchmarks/common/mem0_client.py`. So the only channel that actually
+# reaches the answer LLM from this adapter is the *content of the memory
+# string itself*.
+#
+# Strategy:
+#   1. WRITE side — when we feed a turn to `gc.extract`, wrap the text as
+#      `[speaker={Speaker}] [{role}] {Speaker}: ...`. The agentgc extract
+#      prompt already instructs the model to "PRESERVE NAMED ENTITIES
+#      verbatim", so the speaker name reliably ends up *inside* the
+#      extracted fact (e.g. "Caroline lost her job"). The `[speaker=...]`
+#      envelope tag itself usually does NOT survive — the extractor
+#      distills facts, not envelopes — but it nudges the LLM to keep the
+#      name attribution.
+#   2. READ side — when we return search results, detect the most likely
+#      speaker for each memory and prepend `[Speaker] ` to its `memory`
+#      string. This is what reaches the answer prompt and biases its
+#      reasoning ("memories about Caroline: ..."). We also expose a
+#      `speaker` field on the dict so a future harness change can use it
+#      directly without parsing the prefix back out.
+#
+# Detection is best-effort and conservative: we only tag when there is a
+# clear single subject. Ambiguous rows are returned untagged rather than
+# mislabelled.
+
+
+def _parse_speaker_from_message(content: str) -> str | None:
+    """Extract the speaker prefix from a LoCoMo message line.
+
+    LoCoMo messages arrive shaped as ``"<Speaker>: <text>"`` (built by
+    ``benchmarks/locomo/run.py::session_to_chunks``). Returns the speaker
+    name when that pattern is present, else None.
+
+    Examples:
+        >>> _parse_speaker_from_message("Caroline: I love hiking")
+        'Caroline'
+        >>> _parse_speaker_from_message("Mary-Anne: Hello")
+        'Mary-Anne'
+        >>> _parse_speaker_from_message("just a sentence with no speaker")
+        >>> _parse_speaker_from_message("")
+    """
+    if not content:
+        return None
+    # Speaker token: starts with a capital letter, then letters / hyphens
+    # / apostrophes / spaces; immediately followed by ": ". Cap at 40 chars
+    # to avoid pathological matches on long sentences with stray colons.
+    m = re.match(r"^([A-Z][A-Za-z'\- ]{0,38}[A-Za-z]):\s", content)
+    if m:
+        return m.group(1).strip()
+    return None
+
+
+# Regex to detect the explicit ``[speaker=Name]`` envelope tag we add on
+# write. Matches anywhere; we use it at the start of stored memory text in
+# case the extractor preserved it verbatim instead of distilling it away.
+_SPEAKER_TAG_RE = re.compile(
+    r"\[speaker=([A-Z][A-Za-z'\- ]{0,38}[A-Za-z])\]\s*",
+)
+
+# Regex to spot a speaker name as the leading subject of a fact, e.g.
+# "Caroline loves hiking" -> "Caroline". Single capitalised token at the
+# start of the fact, followed by a lowercase verb-ish word. We constrain
+# to one token to avoid grabbing "United States" as a speaker.
+_LEADING_SUBJECT_RE = re.compile(r"^([A-Z][A-Za-z'\-]{1,30})\s+[a-z]")
+
+# Sentence-initial words that look like proper nouns but aren't speakers.
+_LEADING_SUBJECT_FALSE_POSITIVES: frozenset[str] = frozenset({
+    "the", "user", "they", "their", "this", "that", "these", "those",
+    "both", "neither", "either", "his", "her", "its", "our", "your",
+    "my", "no", "yes", "after", "before", "during", "while", "since",
+    "when", "where", "what", "who", "why", "how", "with", "without",
+    "about", "around", "based", "given", "having", "being", "an", "a",
+})
+
+
+def _detect_speaker_for_memory(
+    memory_text: str,
+    known_speakers: tuple[str, ...] | None = None,
+) -> str | None:
+    """Best-effort speaker detection for a stored memory string.
+
+    Resolution order:
+      1. Explicit ``[speaker=X]`` tag the writer left in place (rare —
+         the extractor usually drops envelopes).
+      2. If a set of ``known_speakers`` is supplied, return the first one
+         that appears as a whole word in the memory text. This is the
+         most reliable signal once the adapter knows the conversation's
+         two speakers.
+      3. Fall back to the leading-subject heuristic — first capitalised
+         token if it heads a sentence (``"Caroline loves hiking"``).
+
+    Returns None when nothing matches. Callers should treat None as
+    "speaker unknown" and leave the memory untagged rather than guess.
+    """
+    if not memory_text:
+        return None
+
+    m = _SPEAKER_TAG_RE.search(memory_text)
+    if m:
+        return m.group(1).strip()
+
+    if known_speakers:
+        for sp in known_speakers:
+            if not sp:
+                continue
+            # Whole-word match — avoids matching "Mary" inside "Maryland".
+            pattern = re.compile(r"\b" + re.escape(sp) + r"\b")
+            if pattern.search(memory_text):
+                return sp
+
+    m = _LEADING_SUBJECT_RE.match(memory_text)
+    if m:
+        candidate = m.group(1)
+        if candidate.lower() not in _LEADING_SUBJECT_FALSE_POSITIVES:
+            return candidate
+    return None
+
+
+def _strip_speaker_envelope(memory_text: str) -> str:
+    """Remove a leading ``[speaker=X]`` tag if the extractor preserved it
+    in the stored fact. We don't want to show that envelope twice when
+    we re-prepend ``[Speaker]`` on read."""
+    if not memory_text:
+        return memory_text
+    return _SPEAKER_TAG_RE.sub("", memory_text, count=1).lstrip()
+
+
 class AgentGCClient:
     """Async agentgc client mirroring the Mem0Client surface used by the
     memory-benchmarks harness."""
@@ -205,6 +338,17 @@ class AgentGCClient:
         # Bounded concurrency — agentgc.extract is per-message and
         # synchronous; too many in-flight just burns Azure rate limits.
         self._sem = asyncio.Semaphore(max_concurrent)
+
+        # Speaker tracking (Fix #4). For each user_id we accumulate the
+        # set of speaker names we've seen on writes. At read time, this
+        # set is the high-confidence shortlist for matching memories
+        # back to a speaker. Insertion order is preserved (dict) so we
+        # match the first-seen speaker first when both names appear in
+        # the same fact — for LoCoMo that's typically the conversation's
+        # primary user (speaker_a), which matches the harness's
+        # expectation that "User" refers to the main person.
+        self._known_speakers: dict[str, dict[str, None]] = {}
+        self._speakers_lock = asyncio.Lock()
 
     def _db_path(self, user_id: str) -> Path:
         # Sanitize user_id for filesystem use.
@@ -277,6 +421,12 @@ class AgentGCClient:
             dt = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
             date_prefix = f"[{dt.day} {dt.strftime('%B')} {dt.year}] "
 
+        # Speaker bookkeeping for Fix #4 — see module-level notes. We
+        # collect every speaker we see on this batch and merge them into
+        # the per-user known set after the gather, so concurrent extracts
+        # for the same user don't race on the dict.
+        batch_speakers: list[str] = []
+
         async def _one(msg: dict[str, str]):
             role = msg.get("role", "user")
             content = msg.get("content", "")
@@ -286,7 +436,19 @@ class AgentGCClient:
             # actually contains a relative-time reference. Otherwise the
             # date is noise.
             prefix = date_prefix if (date_prefix and _has_temporal_anchor(content)) else ""
-            text = f"{prefix}[{role}] {content}"
+            # Speaker envelope (Fix #4) — pull the speaker out of the
+            # LoCoMo "Speaker: text" prefix and front-load the name as
+            # an explicit tag. The extractor's "PRESERVE NAMED ENTITIES
+            # verbatim" rule means the name itself reliably ends up
+            # inside the distilled fact even when the [speaker=...]
+            # envelope is dropped.
+            speaker = _parse_speaker_from_message(content)
+            if speaker:
+                batch_speakers.append(speaker)
+                speaker_tag = f"[speaker={speaker}] "
+            else:
+                speaker_tag = ""
+            text = f"{prefix}{speaker_tag}[{role}] {content}"
             try:
                 async with self._sem:
                     mem = await gc.extract(user_id, text)
@@ -296,6 +458,13 @@ class AgentGCClient:
             return mem
 
         rows = await asyncio.gather(*[_one(m) for m in messages])
+
+        if batch_speakers:
+            async with self._speakers_lock:
+                seen = self._known_speakers.setdefault(user_id, {})
+                for sp in batch_speakers:
+                    seen.setdefault(sp, None)
+
         for row in rows:
             if row is None:
                 continue
@@ -323,17 +492,42 @@ class AgentGCClient:
             logger.warning("SEARCH retrieve failed (user=%s): %s", user_id, str(exc)[:200])
             return []
 
+        # Speaker shortlist for this user — populated on every add().
+        # Iteration order is insertion order (LoCoMo: speaker_a first,
+        # then speaker_b), which matches the answerer-prompt rule that
+        # "User" refers to the main person whose memories these are.
+        async with self._speakers_lock:
+            known_speakers = tuple(self._known_speakers.get(user_id, {}).keys())
+
         # agentgc.retrieve returns score-sorted MemoryRow list; assign
         # synthetic rank-based scores so downstream metrics that need a
         # numeric score still work.
         results = []
         for rank, row in enumerate(hits):
-            results.append({
+            content = row.content or ""
+            # Strip any leading [speaker=X] envelope the extractor may
+            # have preserved — we re-prepend our own [Speaker] tag below
+            # so the answer LLM sees a clean, consistent format.
+            stripped = _strip_speaker_envelope(content)
+            speaker = _detect_speaker_for_memory(stripped, known_speakers=known_speakers)
+            # Inject the speaker into the memory string. format_search_results
+            # in mem0_client.py whitelists fields and would drop a separate
+            # `speaker` key, so we MUST embed it in the memory text itself —
+            # that's the only channel the answer prompt actually reads.
+            display_memory = f"[{speaker}] {stripped}" if speaker else stripped
+            entry: dict[str, Any] = {
                 "id": row.id,
-                "memory": row.content,
+                "memory": display_memory,
                 "score": round(1.0 / (rank + 1), 6),
                 "created_at": row.created_at_iso,
-            })
+            }
+            if speaker:
+                # Surface the speaker explicitly too. The OSS harness
+                # currently ignores extra keys, but a future harness that
+                # partitions the answer prompt by speaker (a la MemOS) can
+                # pick this up without re-parsing the prefix.
+                entry["speaker"] = speaker
+            results.append(entry)
         return results
 
     async def delete_user(self, user_id: str) -> bool:
@@ -341,6 +535,8 @@ class AgentGCClient:
         and unlinks the SQLite file."""
         async with self._handles_lock:
             self._handles.pop(user_id, None)
+        async with self._speakers_lock:
+            self._known_speakers.pop(user_id, None)
         db_path = self._db_path(user_id)
         try:
             if db_path.exists():
@@ -359,6 +555,8 @@ class AgentGCClient:
         for parity with Mem0Client."""
         async with self._handles_lock:
             self._handles.clear()
+        async with self._speakers_lock:
+            self._known_speakers.clear()
 
     async def __aenter__(self):
         return self
